@@ -1,10 +1,13 @@
+import base64
+import binascii
 from datetime import datetime, timedelta, timezone
-import hashlib
-import hmac
+import os
 import secrets
 from typing import Any
 
 import bcrypt
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from jose import ExpiredSignatureError, JWTError, jwt
 
 from app.core.config import settings
@@ -80,16 +83,52 @@ def generate_signing_secret() -> str:
     return f"whsec_{secrets.token_urlsafe(32)}"
 
 
-def hash_signing_secret(raw_secret: str) -> str:
-    """Compute a one-way keyed HMAC-SHA256 digest of a webhook signing secret."""
-    return hmac.new(
-        settings.JWT_SECRET_KEY.encode("utf-8"),
-        raw_secret.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
+class SecretDecryptionError(Exception):
+    """Raised when an encrypted endpoint signing secret cannot be decrypted."""
 
 
-def verify_signing_secret(raw_secret: str, stored_hash: str) -> bool:
-    """Verify a webhook signing secret against its stored keyed hash in constant time."""
-    expected_hash = hash_signing_secret(raw_secret)
-    return hmac.compare_digest(expected_hash, stored_hash)
+def _decode_aes_key(key_b64: str) -> bytes:
+    try:
+        key = base64.urlsafe_b64decode(key_b64.encode("ascii"))
+    except (ValueError, binascii.Error) as exc:
+        raise SecretDecryptionError("Invalid encryption key format") from exc
+    if len(key) != 32:
+        raise SecretDecryptionError("Invalid encryption key length")
+    return key
+
+
+def encrypt_signing_secret(
+    raw_secret: str,
+    *,
+    associated_data: bytes,
+    key_b64: str | None = None,
+) -> tuple[str, str]:
+    """Encrypt a webhook signing secret using AES-256-GCM authenticated encryption.
+
+    Returns (base64url_ciphertext, base64url_nonce).
+    """
+    key = _decode_aes_key(key_b64 or settings.SIGNING_SECRET_ENCRYPTION_KEY)
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(key).encrypt(nonce, raw_secret.encode("utf-8"), associated_data)
+    return (
+        base64.urlsafe_b64encode(ciphertext).decode("ascii"),
+        base64.urlsafe_b64encode(nonce).decode("ascii"),
+    )
+
+
+def decrypt_signing_secret(
+    ciphertext_b64: str,
+    nonce_b64: str,
+    *,
+    associated_data: bytes,
+    key_b64: str | None = None,
+) -> str:
+    """Decrypt and authenticate an AES-256-GCM encrypted webhook signing secret."""
+    key = _decode_aes_key(key_b64 or settings.SIGNING_SECRET_ENCRYPTION_KEY)
+    try:
+        nonce = base64.urlsafe_b64decode(nonce_b64.encode("ascii"))
+        ciphertext = base64.urlsafe_b64decode(ciphertext_b64.encode("ascii"))
+        plaintext = AESGCM(key).decrypt(nonce, ciphertext, associated_data)
+        return plaintext.decode("utf-8")
+    except (InvalidTag, ValueError, binascii.Error, UnicodeDecodeError) as exc:
+        raise SecretDecryptionError("Failed to decrypt endpoint signing secret") from exc

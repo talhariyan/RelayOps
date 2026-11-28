@@ -1,7 +1,9 @@
+import base64
+import binascii
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve backend/.env regardless of the working directory used to launch uvicorn/alembic/pytest.
@@ -24,6 +26,19 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = Field(..., min_length=32)
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, ge=1)
+
+    SIGNING_SECRET_ENCRYPTION_KEY: str = Field(..., min_length=43)
+
+    @field_validator("SIGNING_SECRET_ENCRYPTION_KEY")
+    @classmethod
+    def validate_encryption_key(cls, value: str) -> str:
+        try:
+            decoded = base64.urlsafe_b64decode(value.encode("ascii"))
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("SIGNING_SECRET_ENCRYPTION_KEY must be valid base64url") from exc
+        if len(decoded) != 32:
+            raise ValueError("SIGNING_SECRET_ENCRYPTION_KEY must decode to exactly 32 bytes")
+        return value
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,

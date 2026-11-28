@@ -1,4 +1,6 @@
+import base64
 from collections.abc import Generator
+import os
 import socket
 import uuid
 
@@ -7,10 +9,11 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.security import verify_signing_secret
+from app.core.security import SecretDecryptionError, decrypt_signing_secret
 from app.database import engine, get_db
 from app.main import app
 from app.models import Endpoint
+from app.services.endpoint_service import get_decrypted_signing_secret
 
 
 @pytest.fixture()
@@ -82,21 +85,51 @@ def test_create_and_list_endpoints_and_signing_secret(
     assert created["description"] == "Billing webhook"
     assert created["is_active"] is True
     assert created["signing_secret"].startswith("whsec_")
-    assert "signing_secret_hash" not in created
+    for hidden_field in (
+        "signing_secret_hash",
+        "signing_secret_ciphertext",
+        "signing_secret_nonce",
+        "signing_secret_key_version",
+    ):
+        assert hidden_field not in created
 
     endpoint_row = db_session.execute(
         select(Endpoint).where(Endpoint.id == uuid.UUID(created["id"]))
     ).scalar_one()
-    assert endpoint_row.signing_secret_hash != created["signing_secret"]
-    assert verify_signing_secret(created["signing_secret"], endpoint_row.signing_secret_hash)
+    assert endpoint_row.signing_secret_ciphertext != created["signing_secret"]
+    assert created["signing_secret"] not in endpoint_row.signing_secret_ciphertext
+    assert endpoint_row.signing_secret_nonce
+    assert endpoint_row.signing_secret_key_version == 1
+    assert get_decrypted_signing_secret(endpoint_row) == created["signing_secret"]
+
+    # Wrong encryption key or mismatched AAD must fail decryption
+    wrong_key = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+    with pytest.raises(SecretDecryptionError):
+        decrypt_signing_secret(
+            endpoint_row.signing_secret_ciphertext,
+            endpoint_row.signing_secret_nonce,
+            associated_data=str(endpoint_row.id).encode("utf-8"),
+            key_b64=wrong_key,
+        )
+    with pytest.raises(SecretDecryptionError):
+        decrypt_signing_secret(
+            endpoint_row.signing_secret_ciphertext,
+            endpoint_row.signing_secret_nonce,
+            associated_data=str(uuid.uuid4()).encode("utf-8"),
+        )
 
     list_resp = client.get("/api/v1/endpoints", headers=headers)
     assert list_resp.status_code == 200
     items = list_resp.json()
     assert len(items) == 1
     assert items[0]["id"] == created["id"]
-    assert "signing_secret" not in items[0]
-    assert "signing_secret_hash" not in items[0]
+    for hidden_field in (
+        "signing_secret",
+        "signing_secret_ciphertext",
+        "signing_secret_nonce",
+        "signing_secret_key_version",
+    ):
+        assert hidden_field not in items[0]
 
 
 def test_get_update_activate_deactivate_and_delete_endpoint(
@@ -116,7 +149,13 @@ def test_get_update_activate_deactivate_and_delete_endpoint(
     get_resp = client.get(f"/api/v1/endpoints/{endpoint_id}", headers=headers)
     assert get_resp.status_code == 200
     assert get_resp.json()["id"] == endpoint_id
-    assert "signing_secret" not in get_resp.json()
+    for hidden_field in (
+        "signing_secret",
+        "signing_secret_ciphertext",
+        "signing_secret_nonce",
+        "signing_secret_key_version",
+    ):
+        assert hidden_field not in get_resp.json()
 
     deactivate_resp = client.patch(
         f"/api/v1/endpoints/{endpoint_id}",
@@ -126,6 +165,8 @@ def test_get_update_activate_deactivate_and_delete_endpoint(
     assert deactivate_resp.status_code == 200
     assert deactivate_resp.json()["is_active"] is False
     assert deactivate_resp.json()["description"] == "Paused"
+    assert "signing_secret" not in deactivate_resp.json()
+    assert "signing_secret_ciphertext" not in deactivate_resp.json()
 
     reactivate_resp = client.patch(
         f"/api/v1/endpoints/{endpoint_id}",
@@ -144,7 +185,7 @@ def test_get_update_activate_deactivate_and_delete_endpoint(
 
 
 def test_rotate_signing_secret(client: TestClient, db_session: Session) -> None:
-    """Rotating a signing secret issues a new secret and invalidates the previous one."""
+    """Rotating a signing secret replaces ciphertext/nonce and invalidates the previous one."""
     headers = _register_and_login(client, "rotate")
 
     create_resp = client.post(
@@ -156,6 +197,12 @@ def test_rotate_signing_secret(client: TestClient, db_session: Session) -> None:
     endpoint_id = create_resp.json()["id"]
     old_secret = create_resp.json()["signing_secret"]
 
+    endpoint_before = db_session.execute(
+        select(Endpoint).where(Endpoint.id == uuid.UUID(endpoint_id))
+    ).scalar_one()
+    old_ciphertext = endpoint_before.signing_secret_ciphertext
+    old_nonce = endpoint_before.signing_secret_nonce
+
     rotate_resp = client.post(
         f"/api/v1/endpoints/{endpoint_id}/rotate-secret",
         headers=headers,
@@ -165,11 +212,15 @@ def test_rotate_signing_secret(client: TestClient, db_session: Session) -> None:
     assert new_secret.startswith("whsec_")
     assert new_secret != old_secret
 
-    endpoint_row = db_session.execute(
+    db_session.expire_all()
+    endpoint_after = db_session.execute(
         select(Endpoint).where(Endpoint.id == uuid.UUID(endpoint_id))
     ).scalar_one()
-    assert verify_signing_secret(new_secret, endpoint_row.signing_secret_hash) is True
-    assert verify_signing_secret(old_secret, endpoint_row.signing_secret_hash) is False
+    assert endpoint_after.signing_secret_ciphertext != old_ciphertext
+    assert endpoint_after.signing_secret_nonce != old_nonce
+    decrypted = get_decrypted_signing_secret(endpoint_after)
+    assert decrypted == new_secret
+    assert decrypted != old_secret
 
 
 def test_missing_and_invalid_authentication(client: TestClient) -> None:

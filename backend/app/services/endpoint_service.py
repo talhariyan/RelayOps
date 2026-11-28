@@ -3,7 +3,11 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.security import generate_signing_secret, hash_signing_secret
+from app.core.security import (
+    decrypt_signing_secret,
+    encrypt_signing_secret,
+    generate_signing_secret,
+)
 from app.models import Endpoint, User
 from app.schemas.endpoint import EndpointCreateRequest, EndpointUpdateRequest
 
@@ -18,13 +22,21 @@ def create_endpoint(
     payload: EndpointCreateRequest,
 ) -> tuple[Endpoint, str]:
     """Create a webhook endpoint for the given user and return (endpoint, raw_secret)."""
+    endpoint_id = uuid.uuid4()
     raw_secret = generate_signing_secret()
+    ciphertext, nonce = encrypt_signing_secret(
+        raw_secret,
+        associated_data=str(endpoint_id).encode("utf-8"),
+    )
     endpoint = Endpoint(
+        id=endpoint_id,
         user_id=user.id,
         url=payload.url,
         description=payload.description,
         is_active=payload.is_active,
-        signing_secret_hash=hash_signing_secret(raw_secret),
+        signing_secret_ciphertext=ciphertext,
+        signing_secret_nonce=nonce,
+        signing_secret_key_version=1,
     )
     db.add(endpoint)
     db.commit()
@@ -91,10 +103,25 @@ def rotate_endpoint_secret(
     user: User,
     endpoint_id: uuid.UUID,
 ) -> tuple[Endpoint, str]:
-    """Generate a new signing secret for an owned endpoint and store its keyed hash."""
+    """Generate a new signing secret for an owned endpoint and store its encrypted value."""
     endpoint = get_endpoint(db, user, endpoint_id)
     raw_secret = generate_signing_secret()
-    endpoint.signing_secret_hash = hash_signing_secret(raw_secret)
+    ciphertext, nonce = encrypt_signing_secret(
+        raw_secret,
+        associated_data=str(endpoint.id).encode("utf-8"),
+    )
+    endpoint.signing_secret_ciphertext = ciphertext
+    endpoint.signing_secret_nonce = nonce
+    endpoint.signing_secret_key_version = 1
     db.commit()
     db.refresh(endpoint)
     return endpoint, raw_secret
+
+
+def get_decrypted_signing_secret(endpoint: Endpoint) -> str:
+    """Decrypt the endpoint signing secret for outgoing webhook signature calculation."""
+    return decrypt_signing_secret(
+        endpoint.signing_secret_ciphertext,
+        endpoint.signing_secret_nonce,
+        associated_data=str(endpoint.id).encode("utf-8"),
+    )

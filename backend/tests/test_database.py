@@ -7,6 +7,7 @@ from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.security import encrypt_signing_secret, generate_signing_secret
 from app.database import SessionLocal, check_db_connection, engine, get_db
 from app.main import app
 from app.models import DeliveryAttempt, Endpoint, Event, User
@@ -77,11 +78,19 @@ def test_model_relationships_and_crud(db_session: Session) -> None:
     db_session.add(user)
     db_session.flush()
 
+    ep_id = uuid.uuid4()
+    ciphertext, nonce = encrypt_signing_secret(
+        generate_signing_secret(),
+        associated_data=str(ep_id).encode("utf-8"),
+    )
     endpoint = Endpoint(
+        id=ep_id,
         user_id=user.id,
         url="https://example.com/webhooks/relayops",
         description="Primary test webhook endpoint",
         is_active=True,
+        signing_secret_ciphertext=ciphertext,
+        signing_secret_nonce=nonce,
     )
     db_session.add(endpoint)
     db_session.flush()
@@ -134,7 +143,18 @@ def test_delivery_attempt_constraints(db_session: Session) -> None:
     db_session.add(user)
     db_session.flush()
 
-    endpoint = Endpoint(user_id=user.id, url="https://example.com/hook")
+    ep_id = uuid.uuid4()
+    ciphertext, nonce = encrypt_signing_secret(
+        generate_signing_secret(),
+        associated_data=str(ep_id).encode("utf-8"),
+    )
+    endpoint = Endpoint(
+        id=ep_id,
+        user_id=user.id,
+        url="https://example.com/hook",
+        signing_secret_ciphertext=ciphertext,
+        signing_secret_nonce=nonce,
+    )
     db_session.add(endpoint)
     db_session.flush()
 

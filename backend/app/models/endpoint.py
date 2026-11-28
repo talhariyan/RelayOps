@@ -2,11 +2,10 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 import uuid
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, func, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.core.security import generate_signing_secret, hash_signing_secret
 from app.database.base import Base
 
 if TYPE_CHECKING:
@@ -44,9 +43,18 @@ class Endpoint(Base):
         server_default=text("true"),
         nullable=False,
     )
-    signing_secret_hash: Mapped[str] = mapped_column(
-        String(64),
-        default=lambda: hash_signing_secret(generate_signing_secret()),
+    signing_secret_ciphertext: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+    )
+    signing_secret_nonce: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+    )
+    signing_secret_key_version: Mapped[int] = mapped_column(
+        Integer,
+        default=1,
+        server_default=text("1"),
         nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(
