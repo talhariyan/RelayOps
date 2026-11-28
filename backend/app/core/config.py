@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, ge=1)
 
     SIGNING_SECRET_ENCRYPTION_KEY: str = Field(..., min_length=43)
+    MAX_EVENT_PAYLOAD_BYTES: int = Field(default=262144, ge=1)
 
     @field_validator("SIGNING_SECRET_ENCRYPTION_KEY")
     @classmethod
