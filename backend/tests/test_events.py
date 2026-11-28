@@ -223,4 +223,3 @@ def test_event_idempotency_database_constraint() -> None:
     )
     assert tuple(column.name for column in constraint.columns) == ("endpoint_id", "idempotency_key")
 
-
