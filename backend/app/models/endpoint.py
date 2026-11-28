@@ -6,6 +6,7 @@ from sqlalchemy import Boolean, DateTime, ForeignKey, String, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.core.security import generate_signing_secret, hash_signing_secret
 from app.database.base import Base
 
 if TYPE_CHECKING:
@@ -41,6 +42,11 @@ class Endpoint(Base):
         Boolean,
         default=True,
         server_default=text("true"),
+        nullable=False,
+    )
+    signing_secret_hash: Mapped[str] = mapped_column(
+        String(64),
+        default=lambda: hash_signing_secret(generate_signing_secret()),
         nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(

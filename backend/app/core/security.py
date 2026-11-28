@@ -1,4 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import secrets
 from typing import Any
 
 import bcrypt
@@ -70,3 +73,23 @@ def decode_access_token(token: str) -> dict[str, Any]:
         raise TokenValidationError("Token missing subject claim", is_expired=False)
 
     return payload
+
+
+def generate_signing_secret() -> str:
+    """Generate a cryptographically secure webhook signing secret."""
+    return f"whsec_{secrets.token_urlsafe(32)}"
+
+
+def hash_signing_secret(raw_secret: str) -> str:
+    """Compute a one-way keyed HMAC-SHA256 digest of a webhook signing secret."""
+    return hmac.new(
+        settings.JWT_SECRET_KEY.encode("utf-8"),
+        raw_secret.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_signing_secret(raw_secret: str, stored_hash: str) -> bool:
+    """Verify a webhook signing secret against its stored keyed hash in constant time."""
+    expected_hash = hash_signing_secret(raw_secret)
+    return hmac.compare_digest(expected_hash, stored_hash)
