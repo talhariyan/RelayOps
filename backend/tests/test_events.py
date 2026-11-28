@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.database import engine, get_db
 from app.core.security import encrypt_signing_secret, generate_signing_secret
 from app.main import app
-from app.models import Endpoint, Event, User
+from app.models import Endpoint, Event, OutboxMessage, User
 from app.schemas.event import EventCreateRequest
 from app.services.event_service import ingest_event
 
@@ -86,6 +86,10 @@ def test_ingestion_persists_pending_event_and_returns_public_receipt(
     assert row.endpoint_id == uuid.UUID(endpoint_id)
     assert row.payload == body["payload"]
     assert row.status == "pending"
+    outbox = db_session.execute(
+        select(OutboxMessage).where(OutboxMessage.event_id == row.id)
+    ).scalar_one()
+    assert outbox.status == "pending"
 
 
 def test_idempotency_replays_conflicts_and_is_endpoint_scoped(client: TestClient) -> None:

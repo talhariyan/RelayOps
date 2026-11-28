@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.security import SecretDecryptionError, decrypt_signing_secret
 from app.database import engine, get_db
 from app.main import app
-from app.models import DeliveryAttempt, Endpoint, Event
+from app.models import DeliveryAttempt, Endpoint, Event, OutboxMessage
 from app.services.endpoint_service import get_decrypted_signing_secret
 
 
@@ -308,6 +308,8 @@ def test_endpoint_soft_delete_preserves_events_and_delivery_history(
     )
     db_session.add(event)
     db_session.flush()
+    outbox_message = OutboxMessage(event_id=event.id)
+    db_session.add(outbox_message)
     attempt = DeliveryAttempt(event_id=event.id, attempt_number=1, response_status=503)
     db_session.add(attempt)
     db_session.flush()
@@ -319,6 +321,8 @@ def test_endpoint_soft_delete_preserves_events_and_delivery_history(
     assert stored_endpoint.deleted_at is not None
     assert stored_endpoint.is_active is False
     assert db_session.get(Event, event.id) is not None
+    assert db_session.get(OutboxMessage, outbox_message.id) is not None
+    assert db_session.get(OutboxMessage, outbox_message.id).status == "pending"
     assert db_session.get(DeliveryAttempt, attempt.id) is not None
     assert client.get("/api/v1/endpoints", headers=headers).json() == []
     assert client.post(

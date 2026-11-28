@@ -65,6 +65,7 @@ def test_migrations_applied_all_tables_exist() -> None:
         "users",
         "endpoints",
         "events",
+        "outbox_messages",
         "delivery_attempts",
     }.issubset(tables)
 

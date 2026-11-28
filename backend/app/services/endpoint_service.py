@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import uuid
 
 from sqlalchemy import select
@@ -95,8 +96,6 @@ def delete_endpoint(
 ) -> None:
     """Delete an endpoint owned by the user."""
     endpoint = get_endpoint(db, user, endpoint_id)
-    from datetime import datetime, timezone
-
     endpoint.deleted_at = datetime.now(timezone.utc)
     endpoint.is_active = False
     db.commit()
