@@ -62,6 +62,10 @@ class Endpoint(Base):
         server_default=func.now(),
         nullable=False,
     )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     user: Mapped["User"] = relationship(back_populates="endpoints")
     events: Mapped[list["Event"]] = relationship(

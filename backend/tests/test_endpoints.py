@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.security import SecretDecryptionError, decrypt_signing_secret
 from app.database import engine, get_db
 from app.main import app
-from app.models import Endpoint
+from app.models import DeliveryAttempt, Endpoint, Event
 from app.services.endpoint_service import get_decrypted_signing_secret
 
 
@@ -288,6 +288,44 @@ def test_cross_user_access_returns_consistent_404(client: TestClient) -> None:
         )
         assert rot_resp.status_code == 404
         assert rot_resp.json()["detail"] == "Endpoint not found"
+
+
+def test_endpoint_soft_delete_preserves_events_and_delivery_history(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    headers = _register_and_login(client, "soft-delete")
+    create = client.post(
+        "/api/v1/endpoints",
+        json={"url": "https://hooks.example.com/soft-delete"},
+        headers=headers,
+    )
+    endpoint_id = uuid.UUID(create.json()["id"])
+    event = Event(
+        endpoint_id=endpoint_id,
+        event_type="history.test",
+        payload={"preserve": True},
+    )
+    db_session.add(event)
+    db_session.flush()
+    attempt = DeliveryAttempt(event_id=event.id, attempt_number=1, response_status=503)
+    db_session.add(attempt)
+    db_session.flush()
+
+    deleted = client.delete(f"/api/v1/endpoints/{endpoint_id}", headers=headers)
+    assert deleted.status_code == 204
+    stored_endpoint = db_session.get(Endpoint, endpoint_id)
+    assert stored_endpoint is not None
+    assert stored_endpoint.deleted_at is not None
+    assert stored_endpoint.is_active is False
+    assert db_session.get(Event, event.id) is not None
+    assert db_session.get(DeliveryAttempt, attempt.id) is not None
+    assert client.get("/api/v1/endpoints", headers=headers).json() == []
+    assert client.post(
+        f"/api/v1/endpoints/{endpoint_id}/events",
+        json={"event_type": "after.delete", "payload": {}},
+        headers=headers,
+    ).status_code == 404
 
 
 @pytest.mark.parametrize(

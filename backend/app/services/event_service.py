@@ -42,7 +42,11 @@ def ingest_event(
 ) -> Event:
     """Persist one event; DB uniqueness arbitrates concurrent idempotent requests."""
     endpoint = db.execute(
-        select(Endpoint).where(Endpoint.id == endpoint_id, Endpoint.user_id == user.id)
+        select(Endpoint).where(
+            Endpoint.id == endpoint_id,
+            Endpoint.user_id == user.id,
+            Endpoint.deleted_at.is_(None),
+        )
     ).scalar_one_or_none()
     if endpoint is None:
         raise EventEndpointNotFoundError("Endpoint not found")

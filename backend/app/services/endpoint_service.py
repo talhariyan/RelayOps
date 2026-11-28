@@ -48,7 +48,7 @@ def list_endpoints(db: Session, user: User) -> list[Endpoint]:
     """List all webhook endpoints belonging to the authenticated user."""
     stmt = (
         select(Endpoint)
-        .where(Endpoint.user_id == user.id)
+        .where(Endpoint.user_id == user.id, Endpoint.deleted_at.is_(None))
         .order_by(Endpoint.created_at.desc())
     )
     return list(db.execute(stmt).scalars().all())
@@ -63,6 +63,7 @@ def get_endpoint(
     stmt = select(Endpoint).where(
         Endpoint.id == endpoint_id,
         Endpoint.user_id == user.id,
+        Endpoint.deleted_at.is_(None),
     )
     endpoint = db.execute(stmt).scalar_one_or_none()
     if endpoint is None:
@@ -94,7 +95,10 @@ def delete_endpoint(
 ) -> None:
     """Delete an endpoint owned by the user."""
     endpoint = get_endpoint(db, user, endpoint_id)
-    db.delete(endpoint)
+    from datetime import datetime, timezone
+
+    endpoint.deleted_at = datetime.now(timezone.utc)
+    endpoint.is_active = False
     db.commit()
 
 
