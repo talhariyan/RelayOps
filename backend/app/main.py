@@ -3,6 +3,7 @@ import logging
 
 from fastapi import FastAPI
 
+from app.api import auth_router
 from app.core.config import settings
 from app.database import check_db_connection
 
@@ -24,6 +25,8 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+app.include_router(auth_router)
 
 
 @app.get("/")
