@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Endpoint, Event, User
+from app.models import Endpoint, Event, OutboxMessage, User
 from app.schemas.event import EventCreateRequest
 
 
@@ -74,8 +74,10 @@ def ingest_event(
         idempotency_key=idempotency_key,
         request_hash=request_hash,
     )
-    db.add(event)
     try:
+        db.add(event)
+        db.flush()
+        db.add(OutboxMessage(event_id=event.id))
         db.commit()
     except IntegrityError:
         db.rollback()

@@ -11,6 +11,7 @@ from app.database.base import Base
 if TYPE_CHECKING:
     from app.models.delivery_attempt import DeliveryAttempt
     from app.models.endpoint import Endpoint
+    from app.models.outbox_message import OutboxMessage
 
 
 class Event(Base):
@@ -61,6 +62,12 @@ class Event(Base):
     endpoint: Mapped["Endpoint"] = relationship(back_populates="events")
     delivery_attempts: Mapped[list["DeliveryAttempt"]] = relationship(
         back_populates="event",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    outbox_message: Mapped["OutboxMessage | None"] = relationship(
+        back_populates="event",
+        uselist=False,
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
