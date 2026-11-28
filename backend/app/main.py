@@ -3,7 +3,7 @@ import logging
 
 from fastapi import FastAPI
 
-from app.api import auth_router, endpoints_router
+from app.api import auth_router, endpoints_router, events_router
 from app.core.config import settings
 from app.database import check_db_connection
 
@@ -28,6 +28,7 @@ app = FastAPI(
 
 app.include_router(auth_router)
 app.include_router(endpoints_router)
+app.include_router(events_router)
 
 
 @app.get("/")
