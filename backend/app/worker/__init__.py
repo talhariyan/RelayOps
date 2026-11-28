@@ -1,0 +1,1 @@
+"""Background event processing components."""

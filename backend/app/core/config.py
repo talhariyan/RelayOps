@@ -30,6 +30,19 @@ class Settings(BaseSettings):
     SIGNING_SECRET_ENCRYPTION_KEY: str = Field(..., min_length=43)
     MAX_EVENT_PAYLOAD_BYTES: int = Field(default=262144, ge=1)
 
+    REDIS_URL: str = "redis://localhost:6379/0"
+    CELERY_EVENT_QUEUE: str = "event-processing"
+    CELERY_VISIBILITY_TIMEOUT_SECONDS: int = Field(default=300, ge=60)
+    WORKER_TASK_MAX_RETRIES: int = Field(default=5, ge=0)
+    WORKER_TASK_RETRY_MAX_SECONDS: int = Field(default=60, ge=1)
+    EVENT_PROCESSING_LEASE_SECONDS: int = Field(default=180, ge=30)
+    OUTBOX_POLL_INTERVAL_SECONDS: float = Field(default=1.0, gt=0)
+    OUTBOX_BATCH_SIZE: int = Field(default=50, ge=1, le=1000)
+    OUTBOX_CLAIM_LEASE_SECONDS: int = Field(default=60, ge=5)
+    OUTBOX_RETRY_BASE_SECONDS: int = Field(default=1, ge=1)
+    OUTBOX_RETRY_MAX_SECONDS: int = Field(default=300, ge=1)
+    OUTBOX_RECONCILE_AFTER_SECONDS: int = Field(default=60, ge=1)
+
     @field_validator("SIGNING_SECRET_ENCRYPTION_KEY")
     @classmethod
     def validate_encryption_key(cls, value: str) -> str:
