@@ -152,10 +152,20 @@ def recover_unconsumed_messages(
     count = 0
     with session_factory() as session:
         with session.begin():
-            stale_event = and_(
-                StoredEvent.status == "pending",
-                OutboxMessage.status == "published",
-                OutboxMessage.published_at <= cutoff,
+            stale_event = or_(
+                and_(
+                    StoredEvent.status == "pending",
+                    OutboxMessage.status == "published",
+                    OutboxMessage.published_at <= cutoff,
+                ),
+                and_(
+                    StoredEvent.status == "processing",
+                    StoredEvent.processing_lease_until <= now,
+                    or_(
+                        OutboxMessage.status != "processing",
+                        OutboxMessage.lease_expires_at <= now,
+                    ),
+                ),
             )
             rows = session.execute(
                 select(OutboxMessage, StoredEvent)
@@ -166,6 +176,11 @@ def recover_unconsumed_messages(
                 .with_for_update(skip_locked=True)
             ).all()
             for outbox, event in rows:
+                if event.status == "processing":
+                    event.status = "pending"
+                    event.processing_token = None
+                    event.processing_started_at = None
+                    event.processing_lease_until = None
                 outbox.status = "pending"
                 outbox.next_attempt_at = now
                 outbox.published_at = None
