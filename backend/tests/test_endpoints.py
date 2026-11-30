@@ -1,5 +1,6 @@
 import base64
 from collections.abc import Generator
+from datetime import datetime, timezone
 import os
 import socket
 import uuid
@@ -310,7 +311,13 @@ def test_endpoint_soft_delete_preserves_events_and_delivery_history(
     db_session.flush()
     outbox_message = OutboxMessage(event_id=event.id)
     db_session.add(outbox_message)
-    attempt = DeliveryAttempt(event_id=event.id, attempt_number=1, response_status=503)
+    attempt = DeliveryAttempt(
+        event_id=event.id,
+        attempt_number=1,
+        outcome="legacy",
+        completed_at=datetime.now(timezone.utc),
+        response_status=503,
+    )
     db_session.add(attempt)
     db_session.flush()
 

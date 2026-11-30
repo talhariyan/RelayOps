@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from datetime import datetime, timezone
 import uuid
 
 from fastapi.testclient import TestClient
@@ -104,15 +105,35 @@ def test_model_relationships_and_crud(db_session: Session) -> None:
     )
     db_session.add(event)
     db_session.flush()
+    assert event.delivery_attempt_count == 0
+    assert event.delivery_generation == 0
+    assert event.next_attempt_at is None
+    assert event.delivery_token is None
+    assert event.delivery_lease_until is None
+    assert event.delivered_at is None
 
     attempt = DeliveryAttempt(
         event_id=event.id,
         attempt_number=1,
+        outcome="legacy",
+        completed_at=datetime.now(timezone.utc),
         response_status=200,
         response_body='{"received": true}',
     )
     db_session.add(attempt)
     db_session.flush()
+    assert attempt.outcome == "legacy"
+    assert attempt.completed_at is not None
+    assert attempt.duration_ms is None
+    assert attempt.error_class is None
+    assert attempt.error_summary is None
+
+    duplicate_attempt = DeliveryAttempt(event_id=event.id, attempt_number=1)
+    nested = db_session.begin_nested()
+    db_session.add(duplicate_attempt)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    nested.rollback()
 
     # Verify forward and reverse relationships
     fetched_user = db_session.execute(select(User).where(User.id == user.id)).scalar_one()
@@ -170,9 +191,66 @@ def test_delivery_attempt_constraints(db_session: Session) -> None:
     invalid_attempt = DeliveryAttempt(
         event_id=event.id,
         attempt_number=0,
+        outcome="in_progress",
         response_status=500,
     )
     db_session.add(invalid_attempt)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_event_delivery_lifecycle_states_and_claim_constraint(db_session: Session) -> None:
+    user = User(
+        email=f"lifecycle-{uuid.uuid4()}@relayops.dev",
+        password_hash="$2b$12$examplehashedpasswordvalue000000000000000000000000",
+    )
+    db_session.add(user)
+    db_session.flush()
+    endpoint_id = uuid.uuid4()
+    ciphertext, nonce = encrypt_signing_secret(
+        generate_signing_secret(), associated_data=str(endpoint_id).encode("utf-8")
+    )
+    endpoint = Endpoint(
+        id=endpoint_id,
+        user_id=user.id,
+        url="https://example.com/lifecycle",
+        signing_secret_ciphertext=ciphertext,
+        signing_secret_nonce=nonce,
+    )
+    db_session.add(endpoint)
+    db_session.flush()
+    event = Event(endpoint_id=endpoint.id, event_type="lifecycle.test", payload={})
+    db_session.add(event)
+    db_session.flush()
+
+    for status in (
+        "pending",
+        "processing",
+        "ready_for_delivery",
+        "delivering",
+        "retry_scheduled",
+        "delivered",
+        "failed_permanently",
+    ):
+        event.status = status
+        if status == "processing":
+            event.processing_token = uuid.uuid4()
+            event.processing_started_at = datetime.now(timezone.utc)
+            event.processing_lease_until = datetime.now(timezone.utc)
+        else:
+            event.processing_token = None
+            event.processing_started_at = None
+            event.processing_lease_until = None
+        if status == "delivering":
+            event.delivery_token = uuid.uuid4()
+            event.delivery_lease_until = datetime.now(timezone.utc)
+        else:
+            event.delivery_token = None
+            event.delivery_lease_until = None
+        db_session.flush()
+
+    event.status = "unknown_state"
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
