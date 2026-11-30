@@ -53,7 +53,7 @@ celery_app.conf.update(
     worker_cancel_long_running_tasks_on_connection_loss=True,
     worker_prefetch_multiplier=1,
     task_default_delivery_mode="persistent",
-    task_soft_time_limit=60,
-    task_time_limit=90,
+    task_soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS,
+    task_time_limit=settings.CELERY_TASK_HARD_TIME_LIMIT_SECONDS,
     task_track_started=False,
 )

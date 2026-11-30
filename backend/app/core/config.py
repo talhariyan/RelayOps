@@ -3,7 +3,7 @@ import binascii
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve backend/.env regardless of the working directory used to launch uvicorn/alembic/pytest.
@@ -33,9 +33,18 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
     CELERY_EVENT_QUEUE: str = "event-processing"
     CELERY_VISIBILITY_TIMEOUT_SECONDS: int = Field(default=300, ge=60)
+    CELERY_TASK_SOFT_TIME_LIMIT_SECONDS: int = Field(default=60, ge=1)
+    CELERY_TASK_HARD_TIME_LIMIT_SECONDS: int = Field(default=90, ge=1)
     WORKER_TASK_MAX_RETRIES: int = Field(default=5, ge=0)
     WORKER_TASK_RETRY_MAX_SECONDS: int = Field(default=60, ge=1)
     EVENT_PROCESSING_LEASE_SECONDS: int = Field(default=180, ge=30)
+    DELIVERY_MAX_ATTEMPTS: int = Field(default=8, ge=1)
+    DELIVERY_HTTP_DEADLINE_SECONDS: int = Field(default=20, ge=1)
+    DELIVERY_RECOVERY_POLL_INTERVAL_SECONDS: int = Field(default=5, ge=1)
+    DELIVERY_RECOVERY_MARGIN_SECONDS: int = Field(default=30, ge=1)
+    DELIVERY_LEASE_SECONDS: int = Field(default=180, ge=5)
+    DELIVERY_RETRY_BASE_SECONDS: int = Field(default=1, ge=1)
+    DELIVERY_RETRY_MAX_SECONDS: int = Field(default=900, ge=1)
     OUTBOX_POLL_INTERVAL_SECONDS: float = Field(default=1.0, gt=0)
     OUTBOX_BATCH_SIZE: int = Field(default=50, ge=1, le=1000)
     OUTBOX_CLAIM_LEASE_SECONDS: int = Field(default=60, ge=5)
@@ -53,6 +62,27 @@ class Settings(BaseSettings):
         if len(decoded) != 32:
             raise ValueError("SIGNING_SECRET_ENCRYPTION_KEY must decode to exactly 32 bytes")
         return value
+
+    @model_validator(mode="after")
+    def validate_delivery_time_limits(self) -> "Settings":
+        """Keep future HTTP execution within its worker lease with recovery slack."""
+        if self.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS >= self.CELERY_TASK_HARD_TIME_LIMIT_SECONDS:
+            raise ValueError("CELERY_TASK_SOFT_TIME_LIMIT_SECONDS must be below the hard time limit")
+        if self.DELIVERY_HTTP_DEADLINE_SECONDS >= self.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS:
+            raise ValueError("DELIVERY_HTTP_DEADLINE_SECONDS must be below the Celery soft time limit")
+        minimum_recovery_margin = 2 * self.DELIVERY_RECOVERY_POLL_INTERVAL_SECONDS
+        if self.DELIVERY_RECOVERY_MARGIN_SECONDS < minimum_recovery_margin:
+            raise ValueError(
+                "DELIVERY_RECOVERY_MARGIN_SECONDS must cover at least two recovery poll intervals"
+            )
+        minimum_lease = (
+            self.CELERY_TASK_HARD_TIME_LIMIT_SECONDS + self.DELIVERY_RECOVERY_MARGIN_SECONDS
+        )
+        if self.DELIVERY_LEASE_SECONDS <= minimum_lease:
+            raise ValueError(
+                "DELIVERY_LEASE_SECONDS must exceed the Celery hard limit plus recovery margin"
+            )
+        return self
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,

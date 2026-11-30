@@ -14,11 +14,22 @@ from app.services.endpoint_service import (
     rotate_endpoint_secret,
     update_endpoint,
 )
+from app.services.delivery_service import (
+    DeliveryClaim,
+    DeliveryResult,
+    claim_delivery,
+    complete_delivery,
+    recover_expired_deliveries,
+)
 
 __all__ = [
     "EmailAlreadyRegisteredError",
     "EndpointNotFoundError",
+    "DeliveryClaim",
+    "DeliveryResult",
     "authenticate_user",
+    "claim_delivery",
+    "complete_delivery",
     "create_endpoint",
     "delete_endpoint",
     "get_decrypted_signing_secret",
@@ -26,6 +37,7 @@ __all__ = [
     "get_user_by_email",
     "list_endpoints",
     "register_user",
+    "recover_expired_deliveries",
     "rotate_endpoint_secret",
     "update_endpoint",
 ]
