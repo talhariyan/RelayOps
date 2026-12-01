@@ -1,6 +1,6 @@
 """PostgreSQL outbox polling and Celery broker publication."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.database import SessionLocal
 from app.models import Event as StoredEvent
-from app.models import OutboxMessage
+from app.models import Endpoint, OutboxMessage
 from app.worker.celery_app import EVENT_QUEUE, celery_app
 
 logger = logging.getLogger(__name__)
@@ -37,8 +37,13 @@ def claim_batch(
     limit: int | None = None,
     lease_seconds: int | None = None,
     now: datetime | None = None,
+    event_ids: Collection[uuid.UUID] | None = None,
 ) -> list[OutboxClaim]:
-    """Claim eligible outbox rows in a short SKIP LOCKED transaction."""
+    """Claim eligible outbox rows in a short SKIP LOCKED transaction.
+
+    ``event_ids`` optionally scopes a batch, which is useful for targeted
+    maintenance and isolated PostgreSQL concurrency tests.
+    """
     now = now or datetime.now(timezone.utc)
     dispatcher_id = dispatcher_id or f"{socket.gethostname()}:{uuid.uuid4()}"
     limit = limit or settings.OUTBOX_BATCH_SIZE
@@ -56,9 +61,13 @@ def claim_batch(
                     OutboxMessage.lease_expires_at <= now,
                 ),
             )
+            statement = select(OutboxMessage).where(eligible)
+            if event_ids is not None:
+                if not event_ids:
+                    return []
+                statement = statement.where(OutboxMessage.event_id.in_(event_ids))
             rows = session.execute(
-                select(OutboxMessage)
-                .where(eligible)
+                statement
                 .order_by(OutboxMessage.next_attempt_at.asc().nullsfirst(), OutboxMessage.created_at)
                 .limit(limit)
                 .with_for_update(skip_locked=True)
@@ -143,8 +152,14 @@ def recover_unconsumed_messages(
     now: datetime | None = None,
     grace_seconds: int | None = None,
     limit: int | None = None,
+    event_ids: Collection[uuid.UUID] | None = None,
 ) -> int:
-    """Requeue published messages whose events have not reached durable worker state."""
+    """Requeue stale messages whose event work has not reached a durable next state.
+
+    Event rows are locked before their outbox rows to match delivery lifecycle
+    lock ordering. The outbox row is rechecked after its lock is acquired so a
+    dispatcher claim that started concurrently is never reset.
+    """
     now = now or datetime.now(timezone.utc)
     grace_seconds = grace_seconds or settings.OUTBOX_RECONCILE_AFTER_SECONDS
     limit = limit or settings.OUTBOX_BATCH_SIZE
@@ -152,11 +167,20 @@ def recover_unconsumed_messages(
     count = 0
     with session_factory() as session:
         with session.begin():
+            if event_ids is not None and not event_ids:
+                return 0
             stale_event = or_(
                 and_(
                     StoredEvent.status == "pending",
                     OutboxMessage.status == "published",
                     OutboxMessage.published_at <= cutoff,
+                    or_(Endpoint.is_active.is_(True), Endpoint.deleted_at.is_not(None)),
+                ),
+                and_(
+                    StoredEvent.status == "ready_for_delivery",
+                    OutboxMessage.status == "published",
+                    OutboxMessage.published_at <= cutoff,
+                    or_(Endpoint.is_active.is_(True), Endpoint.deleted_at.is_not(None)),
                 ),
                 and_(
                     StoredEvent.status == "processing",
@@ -167,22 +191,75 @@ def recover_unconsumed_messages(
                     ),
                 ),
             )
-            rows = session.execute(
-                select(OutboxMessage, StoredEvent)
-                .join(StoredEvent, StoredEvent.id == OutboxMessage.event_id)
-                .where(stale_event)
+            statement = (
+                select(StoredEvent)
+                .join(OutboxMessage, OutboxMessage.event_id == StoredEvent.id)
+                .join(Endpoint, Endpoint.id == StoredEvent.endpoint_id)
+                .where(
+                    stale_event,
+                    or_(
+                        OutboxMessage.next_attempt_at.is_(None),
+                        OutboxMessage.next_attempt_at <= now,
+                    ),
+                )
                 .order_by(OutboxMessage.created_at)
                 .limit(limit)
-                .with_for_update(skip_locked=True)
-            ).all()
-            for outbox, event in rows:
+            )
+            if event_ids is not None:
+                statement = statement.where(OutboxMessage.event_id.in_(event_ids))
+            events = session.execute(
+                statement.with_for_update(of=StoredEvent, skip_locked=True)
+            ).scalars().all()
+            for event in events:
+                # Keep a fixed lock order (event then outbox) with retry/recovery
+                # lifecycle transactions. A dispatcher may claim the outbox row
+                # between candidate selection and this lock, so recheck every
+                # predicate while both relevant rows are protected.
+                outbox = session.execute(
+                    select(OutboxMessage)
+                    .where(OutboxMessage.event_id == event.id)
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if outbox is None:
+                    continue
+                is_stale_pending = (
+                    event.status == "pending"
+                    and outbox.status == "published"
+                    and outbox.published_at is not None
+                    and outbox.published_at <= cutoff
+                )
+                is_stale_ready = (
+                    event.status == "ready_for_delivery"
+                    and outbox.status == "published"
+                    and outbox.published_at is not None
+                    and outbox.published_at <= cutoff
+                )
+                is_stale_processing = (
+                    event.status == "processing"
+                    and event.processing_lease_until is not None
+                    and event.processing_lease_until <= now
+                    and (
+                        outbox.status != "processing"
+                        or (
+                            outbox.lease_expires_at is not None
+                            and outbox.lease_expires_at <= now
+                        )
+                    )
+                )
+                due = outbox.next_attempt_at is None or outbox.next_attempt_at <= now
+                if not due or not (is_stale_pending or is_stale_ready or is_stale_processing):
+                    continue
+
                 if event.status == "processing":
                     event.status = "pending"
                     event.processing_token = None
                     event.processing_started_at = None
                     event.processing_lease_until = None
                 outbox.status = "pending"
-                outbox.next_attempt_at = now
+                # Preserve an existing due timestamp. In particular, never turn
+                # a future retry schedule into an immediately publishable row.
+                if outbox.next_attempt_at is None:
+                    outbox.next_attempt_at = now
                 outbox.published_at = None
                 outbox.claim_token = None
                 outbox.claimed_by = None
@@ -195,8 +272,14 @@ def dispatch_once(
     *,
     session_factory: Callable[[], Session] = SessionLocal,
     publish: Callable[[uuid.UUID], None] = _publish_event,
+    recover_deliveries: Callable[..., int] | None = None,
 ) -> int:
-    """Recover stale work, publish a claimed batch, and persist outcomes."""
+    """Recover delivery/event work, rediscover lost tasks, then publish due rows."""
+    if recover_deliveries is None:
+        from app.services.delivery_service import recover_expired_deliveries
+
+        recover_deliveries = recover_expired_deliveries
+    recover_deliveries(session_factory)
     recover_unconsumed_messages(session_factory)
     claims = claim_batch(session_factory)
     for claim in claims:
@@ -216,8 +299,12 @@ def run_forever(stop_event: Event | None = None) -> None:
     while not stop_event.is_set():
         try:
             processed = dispatch_once()
-        except Exception:
-            logger.exception("Outbox dispatcher iteration failed")
+        except Exception as exc:
+            # Keep connection strings and exception-provided URLs out of logs.
+            logger.error(
+                "Outbox dispatcher iteration failed (error_type=%s)",
+                type(exc).__name__,
+            )
             processed = 0
         if processed == 0:
             stop_event.wait(settings.OUTBOX_POLL_INTERVAL_SECONDS)
