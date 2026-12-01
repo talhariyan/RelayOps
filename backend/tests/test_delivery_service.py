@@ -1,11 +1,13 @@
 """PostgreSQL integration tests for the delivery lifecycle service."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import fields
 from datetime import datetime, timedelta, timezone
 import base64
 import math
 from threading import Barrier
 import time
+from typing import get_type_hints
 import uuid
 
 import pytest
@@ -25,6 +27,7 @@ from app.services.delivery_service import (
     recover_expired_deliveries,
     _retry_delay_seconds,
 )
+from app.services.http_delivery.engine import DeliveryResult as HTTPDeliveryResult
 
 
 def _create_event(
@@ -100,6 +103,47 @@ def _event_and_attempt(event_id: uuid.UUID) -> tuple[Event, list[DeliveryAttempt
         for attempt in attempts:
             session.expunge(attempt)
         return event, attempts
+
+
+def test_http_engine_result_matches_and_is_consumed_by_lifecycle_contract() -> None:
+    lifecycle_fields = fields(DeliveryResult)
+    http_fields = fields(HTTPDeliveryResult)
+    assert [field.name for field in http_fields] == [field.name for field in lifecycle_fields]
+    assert [field.default for field in http_fields] == [field.default for field in lifecycle_fields]
+    lifecycle_types = get_type_hints(DeliveryResult)
+    http_types = get_type_hints(HTTPDeliveryResult)
+    assert http_types == lifecycle_types
+
+    user_id, _, event_id = _create_event()
+    try:
+        claim = claim_delivery(event_id, max_attempts=3)
+        assert claim is not None
+        result = HTTPDeliveryResult(
+            outcome="retryable_failure",
+            duration_ms=27,
+            response_status=503,
+            error_class="http_5xx",
+            retry_after_seconds=12.0,
+        )
+        assert complete_delivery(
+            claim,
+            result,
+            max_attempts=3,
+            retry_base_seconds=10,
+            retry_max_seconds=100,
+            uniform=lambda _low, _high: 4,
+        )
+
+        event, attempts = _event_and_attempt(event_id)
+        assert event.status == "retry_scheduled"
+        assert len(attempts) == 1
+        assert attempts[0].outcome == "retryable_failure"
+        assert attempts[0].response_status == 503
+        assert attempts[0].error_class == "http_5xx"
+        assert attempts[0].error_summary == "Destination returned a server error"
+        assert event.next_attempt_at == attempts[0].completed_at + timedelta(seconds=12)
+    finally:
+        _delete_user(user_id)
 
 
 def test_claim_allocates_attempt_and_duplicate_task_is_noop() -> None:

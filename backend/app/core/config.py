@@ -1,10 +1,12 @@
 import base64
 import binascii
 from functools import lru_cache
+import json
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # Resolve backend/.env regardless of the working directory used to launch uvicorn/alembic/pytest.
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -40,6 +42,16 @@ class Settings(BaseSettings):
     EVENT_PROCESSING_LEASE_SECONDS: int = Field(default=180, ge=30)
     DELIVERY_MAX_ATTEMPTS: int = Field(default=8, ge=1)
     DELIVERY_HTTP_DEADLINE_SECONDS: int = Field(default=20, ge=1)
+    DELIVERY_HTTP_CONNECT_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0)
+    DELIVERY_HTTP_READ_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0)
+    DELIVERY_HTTP_WRITE_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0)
+    DELIVERY_HTTP_POOL_TIMEOUT_SECONDS: float = Field(default=2.0, gt=0)
+    DELIVERY_MAX_RESPONSE_BYTES: int = Field(default=65536, ge=1024)
+    DELIVERY_MAX_RESPONSE_HEADERS: int = Field(default=64, ge=1)
+    DELIVERY_MAX_RESPONSE_HEADER_BYTES: int = Field(default=16384, ge=1024)
+    DELIVERY_ALLOW_INSECURE_HTTP: bool = False
+    DELIVERY_ALLOW_CUSTOM_PORTS: bool = False
+    DELIVERY_ALLOWED_PORTS: Annotated[list[int], NoDecode] = Field(default_factory=lambda: [443])
     DELIVERY_RECOVERY_POLL_INTERVAL_SECONDS: int = Field(default=5, ge=1)
     DELIVERY_RECOVERY_MARGIN_SECONDS: int = Field(default=30, ge=1)
     DELIVERY_LEASE_SECONDS: int = Field(default=180, ge=5)
@@ -63,9 +75,78 @@ class Settings(BaseSettings):
             raise ValueError("SIGNING_SECRET_ENCRYPTION_KEY must decode to exactly 32 bytes")
         return value
 
+    @field_validator("DELIVERY_ALLOWED_PORTS", mode="before")
+    @classmethod
+    def parse_allowed_ports(cls, value: object) -> list[int]:
+        def _parse_port(item: object) -> int:
+            if isinstance(item, bool):
+                raise ValueError("DELIVERY_ALLOWED_PORTS entries cannot be booleans")
+            if isinstance(item, int):
+                port = item
+            elif isinstance(item, str):
+                token = item.strip()
+                if not token or not token.isascii() or not token.isdigit():
+                    raise ValueError(
+                        "DELIVERY_ALLOWED_PORTS string entries must be digits only"
+                    )
+                port = int(token)
+            else:
+                raise ValueError(
+                    "DELIVERY_ALLOWED_PORTS entries must be integers or digit-only strings"
+                )
+            if not (1 <= port <= 65535):
+                raise ValueError("DELIVERY_ALLOWED_PORTS entries must be between 1 and 65535")
+            return port
+
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                raise ValueError("DELIVERY_ALLOWED_PORTS must contain at least one port")
+            if raw.startswith("[") and raw.endswith("]"):
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("DELIVERY_ALLOWED_PORTS JSON value is invalid") from exc
+                if not isinstance(parsed, list):
+                    raise ValueError("DELIVERY_ALLOWED_PORTS JSON value must be a list")
+                items: list[object] = parsed
+            else:
+                parts = raw.split(",")
+                if any(not part.strip() for part in parts):
+                    raise ValueError("DELIVERY_ALLOWED_PORTS contains an empty port entry")
+                items = [part.strip() for part in parts]
+        elif isinstance(value, (list, tuple, set)):
+            items = list(value)
+        else:
+            raise ValueError("DELIVERY_ALLOWED_PORTS must be a list or comma-separated string")
+
+        if not items:
+            raise ValueError("DELIVERY_ALLOWED_PORTS must contain at least one port")
+        return sorted({_parse_port(item) for item in items})
+
     @model_validator(mode="after")
     def validate_delivery_time_limits(self) -> "Settings":
         """Keep future HTTP execution within its worker lease with recovery slack."""
+        if self.ENVIRONMENT.strip().lower() == "production":
+            if self.DELIVERY_ALLOW_INSECURE_HTTP:
+                raise ValueError("DELIVERY_ALLOW_INSECURE_HTTP cannot be enabled in production")
+            if self.DELIVERY_ALLOW_CUSTOM_PORTS:
+                raise ValueError("DELIVERY_ALLOW_CUSTOM_PORTS cannot be enabled in production")
+
+        if not self.DELIVERY_ALLOW_CUSTOM_PORTS and self.DELIVERY_ALLOWED_PORTS != [443]:
+            raise ValueError(
+                "Non-443 ports in DELIVERY_ALLOWED_PORTS require DELIVERY_ALLOW_CUSTOM_PORTS=True"
+            )
+
+        for timeout_name in (
+            "DELIVERY_HTTP_CONNECT_TIMEOUT_SECONDS",
+            "DELIVERY_HTTP_READ_TIMEOUT_SECONDS",
+            "DELIVERY_HTTP_WRITE_TIMEOUT_SECONDS",
+            "DELIVERY_HTTP_POOL_TIMEOUT_SECONDS",
+        ):
+            if getattr(self, timeout_name) > self.DELIVERY_HTTP_DEADLINE_SECONDS:
+                raise ValueError(f"{timeout_name} must not exceed DELIVERY_HTTP_DEADLINE_SECONDS")
+
         if self.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS >= self.CELERY_TASK_HARD_TIME_LIMIT_SECONDS:
             raise ValueError("CELERY_TASK_SOFT_TIME_LIMIT_SECONDS must be below the hard time limit")
         if self.DELIVERY_HTTP_DEADLINE_SECONDS >= self.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS:
